@@ -47,15 +47,16 @@ jobs:
             echo "No new data to commit."
           fi
 
-  deploy-pages:
+  # The upload runs in its own job on purpose. deploy-pages looks the artifact up
+  # by name exactly once, while the artifact listing API needs a moment to index a
+  # freshly finalized artifact; keeping the two in one job makes the lookup race
+  # the upload (see actions/deploy-pages#451).
+  build-pages:
     needs: update-data
     runs-on: ubuntu-latest
     permissions:
+      contents: read
       pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
 
     steps:
       - name: Checkout repository
@@ -72,7 +73,44 @@ jobs:
         with:
           path: docs/
 
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v4
+  deploy-pages:
+    needs: build-pages
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+      actions: read # deploy-pages reads this run's artifacts with the workflow token
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy_1.outputs.page_url || steps.deploy_2.outputs.page_url || steps.deploy_3.outputs.page_url }}
 
+    steps:
+      # Give the artifact listing time to catch up with the upload above.
+      - name: Wait for artifact propagation
+        run: sleep 10
+
+      # deploy-pages has no internal retry for the artifact lookup, so retry the
+      # whole step a couple of times before giving up.
+      - name: Deploy to GitHub Pages
+        id: deploy_1
+        uses: actions/deploy-pages@v4
+        continue-on-error: true
+
+      - name: Wait before retrying
+        if: steps.deploy_1.outcome == 'failure'
+        run: sleep 20
+
+      - name: Deploy to GitHub Pages (retry 1)
+        id: deploy_2
+        if: steps.deploy_1.outcome == 'failure'
+        uses: actions/deploy-pages@v4
+        continue-on-error: true
+
+      - name: Wait before retrying again
+        if: steps.deploy_1.outcome == 'failure' && steps.deploy_2.outcome == 'failure'
+        run: sleep 40
+
+      - name: Deploy to GitHub Pages (retry 2)
+        id: deploy_3
+        if: steps.deploy_1.outcome == 'failure' && steps.deploy_2.outcome == 'failure'
+        uses: actions/deploy-pages@v4
